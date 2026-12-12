@@ -50,6 +50,62 @@ find_packed_texture :: (lookup_table: *Table(string, Packed_Texture_Lookup), pat
     return result, found;
 }
 
+generate_safe_packed_texture_mipmaps :: (
+    using ptr: *Packed_Texture_Rendering_Base,
+) {
+    packed_texture_max_mip_level = 0;
+    if metadata.textures.count == 0 return;
+
+    // Only expose levels where every packed rectangle continues to occupy an
+    // integral mip texel region. Deeper levels could blend neighbouring
+    // materials together while OpenGL downsamples the shared page.
+    max_safe_mip_level := 30;
+    for texture: metadata.textures {
+        texture_safe_mip_level := 0;
+        base_level_pixels_per_downsampled_texel := 2;
+        while downsampling_will_not_mix_packed_texture_with_neighbors(
+            texture,
+            base_level_pixels_per_downsampled_texel,
+        ) {
+            texture_safe_mip_level += 1;
+            base_level_pixels_per_downsampled_texel *= 2;
+        }
+        max_safe_mip_level = min(max_safe_mip_level, texture_safe_mip_level);
+    }
+
+    if max_safe_mip_level <= 0 {
+        gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
+            GL_TEXTURE_2D_ARRAY,
+            GL_TEXTURE_MAX_LEVEL,
+            0);
+        return;
+    }
+
+    packed_texture_max_mip_level = cast(s32) max_safe_mip_level;
+    gl_generate_mipmap_levels_for_texture_bound_to_binding_target_of_active_texture_unit(
+        GL_TEXTURE_2D_ARRAY);
+    gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
+        GL_TEXTURE_2D_ARRAY,
+        GL_TEXTURE_MAX_LEVEL,
+        packed_texture_max_mip_level);
+    gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
+        GL_TEXTURE_2D_ARRAY,
+        GL_TEXTURE_MIN_FILTER,
+        GL_LINEAR_MIPMAP_LINEAR);
+    if gl.GL_EXT_texture_filter_anisotropic {
+        maximum_anisotropy: GLfloat;
+        gl_get_float_values_for_state_parameter(
+            GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT,
+            *maximum_anisotropy);
+        gl_set_float_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
+            GL_TEXTURE_2D_ARRAY,
+            GL_TEXTURE_MAX_ANISOTROPY_EXT,
+            min(4.0, maximum_anisotropy));
+    }
+    log("Packed material textures use % safe mip level(s)",
+        packed_texture_max_mip_level);
+}
+
 init_from_texture_paths :: (
     using ptr: *Packed_Texture_Rendering_Base,
     texture_paths: [] string,
@@ -70,11 +126,11 @@ init_from_texture_paths :: (
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_ROW_LENGTH, 0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_SKIP_PIXELS, 0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_SKIP_ROWS, 0);
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
 
-    packed_texture_array_gl_id = gl_create_texture();
+    packed_texture_array_gl_id = gl_create_texture(.TEXTURE_2D_ARRAY);
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_2D_ARRAY,
+        .TEXTURE_2D_ARRAY,
         packed_texture_array_gl_id,
     );
     gl_define_3d_image_for_texture_bound_to_binding_target_of_active_texture_unit(
@@ -86,7 +142,7 @@ init_from_texture_paths :: (
         xx page_count,
         0,
         GL_RGBA,
-        GL_UNSIGNED_BYTE,
+        .UNSIGNED_BYTE,
         null,
     );
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
@@ -112,6 +168,18 @@ init_from_texture_paths :: (
             log_error("Failed to load packed texture source: %", texture.path);
             continue;
         }
+        defer stbi_image_free(pixels);
+        upload_pixels:=pixels;
+        fitted_pixels:[..]u8;defer array_free(fitted_pixels);
+        if img_w!=texture.w || img_h!=texture.h {
+            array_resize(*fitted_pixels,texture.w*texture.h*RGBA8_BYTES_PER_PIXEL);
+            if stbir_resize_uint8(pixels,img_w,img_h,img_w*RGBA8_BYTES_PER_PIXEL,
+                fitted_pixels.data,cast(s32)texture.w,cast(s32)texture.h,cast(s32)texture.w*RGBA8_BYTES_PER_PIXEL,
+                RGBA8_CHANNEL_COUNT)==0 {
+                log_error("Failed to fit oversized packed texture source: %",texture.path);continue;
+            }
+            upload_pixels=fitted_pixels.data;
+        }
 
         gl_update_3d_subimage_of_texture_bound_to_binding_target_of_active_texture_unit(
             GL_TEXTURE_2D_ARRAY,
@@ -119,15 +187,15 @@ init_from_texture_paths :: (
             xx texture.top_left_x,
             xx texture.top_left_y,
             xx texture.page_index,
-            xx img_w,
-            xx img_h,
+            xx texture.w,
+            xx texture.h,
             1,
             GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            pixels,
+            .UNSIGNED_BYTE,
+            upload_pixels,
         );
-        stbi_image_free(pixels);
     }
+    generate_safe_packed_texture_mipmaps(ptr);
     stbi_set_flip_vertically_on_load(0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_ALIGNMENT, 4);
 
@@ -143,10 +211,10 @@ init_from_texture_paths :: (
         };
     }
 
-    gl_set_active_texture_unit(GL_TEXTURE1);
-    packed_texture_bounding_boxes_gl_id = gl_create_texture();
+    gl_set_active_texture_unit(1);
+    packed_texture_bounding_boxes_gl_id = gl_create_texture(.TEXTURE_1D);
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_1D,
+        .TEXTURE_1D,
         packed_texture_bounding_boxes_gl_id,
     );
     gl_define_1d_image_for_texture_bound_to_binding_target_of_active_texture_unit(
@@ -156,7 +224,7 @@ init_from_texture_paths :: (
         MAX_NUM_TEXTURES,
         0,
         GL_RGBA,
-        GL_FLOAT,
+        .FLOAT,
         bounding_boxes.data,
     );
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
@@ -165,7 +233,7 @@ init_from_texture_paths :: (
         GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
         GL_TEXTURE_1D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
 
     log("Uploaded % source textures directly into % GPU page(s)",
         metadata.textures.count, page_count);
@@ -199,16 +267,16 @@ install_packed_textures_opengl :: (
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_ROW_LENGTH, 0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_SKIP_PIXELS, 0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_SKIP_ROWS, 0);
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
 
-    packed_texture_array_gl_id = gl_create_texture();
+    packed_texture_array_gl_id = gl_create_texture(.TEXTURE_2D_ARRAY);
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_2D_ARRAY,
+        .TEXTURE_2D_ARRAY,
         packed_texture_array_gl_id,
     );
-    texture_array_internal_format: GLint = cast(GLint) GL_RGBA8;
+    texture_array_internal_format: GL_Texture_Internal_Format = .RGBA8;
     if textures.compressed {
-        texture_array_internal_format = cast(GLint) GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        texture_array_internal_format = .COMPRESSED_RGBA_S3TC_DXT5_EXT;
     }
     log("Packed material texture cache uses %", ifx textures.compressed then "BC3" else "RGBA8");
     
@@ -224,8 +292,8 @@ install_packed_textures_opengl :: (
             xx level.page_side_length_px,
             xx pages.page_count_per_mip_level,
             0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
+            .RGBA,
+            .UNSIGNED_BYTE,
             null,
             level.pixels.count,
         );
@@ -259,8 +327,8 @@ install_packed_textures_opengl :: (
             xx level.page_side_length_px,
             xx level.page_side_length_px,
             xx pages.page_count_per_mip_level,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
+            .RGBA,
+            .UNSIGNED_BYTE,
             level.pixels.data,
             level.pixels.count,
             cast(s64) level.page_side_length_px * RGBA8_BYTES_PER_PIXEL,
@@ -279,21 +347,21 @@ install_packed_textures_opengl :: (
         };
     }
 
-    gl_set_active_texture_unit(GL_TEXTURE1);
-    packed_texture_bounding_boxes_gl_id = gl_create_texture();
+    gl_set_active_texture_unit(1);
+    packed_texture_bounding_boxes_gl_id = gl_create_texture(.TEXTURE_1D);
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_1D,
+        .TEXTURE_1D,
         packed_texture_bounding_boxes_gl_id,
     );
     gl_define_1d_image_for_texture_bound_to_binding_target_of_active_texture_unit(
         budgeter,
         GL_TEXTURE_1D,
         0,
-        GL_RGBA32F,
+        .RGBA32F,
         MAX_NUM_PACKED_TEXTURES,
         0,
-        GL_RGBA,
-        GL_FLOAT,
+        .RGBA,
+        .FLOAT,
         bounding_boxes.data,
         bounding_boxes.count * size_of(Vector4),
         .COPY,
@@ -305,7 +373,7 @@ install_packed_textures_opengl :: (
         GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
         GL_TEXTURE_1D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
 
     if budgeter {
         log("Added % packed mip level(s) to the GL budgeter for % GPU page(s)",
@@ -326,15 +394,15 @@ finalize_installed_packed_textures_opengl :: (
     using ptr: *Packed_Texture_Rendering_Base,
     enable_precomputed_mipmaps: bool,
 ) {
-    if retired_texture_array_gl_id != 0 {
+    if retired_texture_array_gl_id.value != 0 {
         gl_delete_texture(retired_texture_array_gl_id);
-        retired_texture_array_gl_id = 0;
+        retired_texture_array_gl_id = .{};
     }
-    if packed_texture_array_gl_id == 0 return;
+    if packed_texture_array_gl_id.value == 0 return;
 
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_2D_ARRAY,
+        .TEXTURE_2D_ARRAY,
         packed_texture_array_gl_id,
     );
 
@@ -396,8 +464,8 @@ finalize_installed_packed_textures_opengl :: (
 Packed_Texture_Rendering_Base :: struct {
 
     metadata: Packed_Texture_Layout;
-    packed_texture_array_gl_id: GLuint;
-    packed_texture_bounding_boxes_gl_id: GLuint;
+    packed_texture_array_gl_id: GL_Texture_Handle(.TEXTURE_2D_ARRAY);
+    packed_texture_bounding_boxes_gl_id: GL_Texture_Handle(.TEXTURE_1D);
     packed_texture_max_mip_level: s32;
     // Independent asset sets keep this prefix resident between scenes.
     resident_page_count: s32;
@@ -405,22 +473,22 @@ Packed_Texture_Rendering_Base :: struct {
     resident_compressed: bool;
     persistent_page_count: s32;
     persistent_texture_count: int;
-    retired_texture_array_gl_id: GLuint; // alive until budgeted prefix copies finish
+    retired_texture_array_gl_id: GL_Texture_Handle(.TEXTURE_2D_ARRAY); // alive until budgeted prefix copies finish
 
 }
 
 bind_packed_textures :: (using ptrb : Packed_Texture_Rendering_Base) {
     // bind the packed texture array to texture unit 0 so the shader can sample from it
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_2D_ARRAY,
+        .TEXTURE_2D_ARRAY,
         packed_texture_array_gl_id,
     );
 
     // bind the bounding box lookup texture to texture unit 1 so the shader can read uv regions
-    gl_set_active_texture_unit(GL_TEXTURE1);
+    gl_set_active_texture_unit(1);
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_1D,
+        .TEXTURE_1D,
         packed_texture_bounding_boxes_gl_id,
     );
 }
@@ -477,22 +545,22 @@ init :: (
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_SKIP_ROWS, 0);
 
     // make texture unit 0 the active unit so subsequent texture operations apply to it
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
 
     // generate a single texture name for our 2d texture array
-    packed_texture_array_gl_id = gl_create_texture();
+    packed_texture_array_gl_id = gl_create_texture(.TEXTURE_2D_ARRAY);
 
     // bind the texture array so we can configure and upload data into it
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_2D_ARRAY,
+        .TEXTURE_2D_ARRAY,
         packed_texture_array_gl_id,
     );
 
-    texture_array_internal_format: GLint = cast(GLint) GL_RGBA8;
+    texture_array_internal_format: GL_Texture_Internal_Format = .RGBA8;
     if compress_packed_texture_array_on_gpu {
         // let the driver choose a supported block-compressed RGBA format while
         // still accepting the unpacked PNG pixels uploaded below.
-        texture_array_internal_format = cast(GLint) GL_COMPRESSED_RGBA;
+        texture_array_internal_format = .COMPRESSED_RGBA;
     }
     gl_define_3d_image_for_texture_bound_to_binding_target_of_active_texture_unit(
         GL_TEXTURE_2D_ARRAY,
@@ -503,7 +571,7 @@ init :: (
         xx page_count,
         0,
         GL_RGBA,
-        GL_UNSIGNED_BYTE,
+        .UNSIGNED_BYTE,
         null,
     );
 
@@ -558,7 +626,7 @@ init :: (
                 xx img_h,
                 1,
                 GL_RGBA,
-                GL_UNSIGNED_BYTE,
+                .UNSIGNED_BYTE,
                 pixels,
             );
             stbi_image_free(pixels);
@@ -574,49 +642,7 @@ init :: (
     mip texel grid. That prevents glGenerateMipmap from averaging adjacent
     packed materials together while it downsamples the page.
     */
-    if generate_mipmaps {
-        max_safe_mip_level := 30;
-        for texture: metadata.textures {
-            texture_safe_mip_level := 0;
-            base_level_pixels_per_downsampled_texel := 2;
-            while downsampling_will_not_mix_packed_texture_with_neighbors(
-                texture,
-                base_level_pixels_per_downsampled_texel,
-            ) {
-                texture_safe_mip_level += 1;
-                base_level_pixels_per_downsampled_texel *= 2;
-            }
-            max_safe_mip_level = min(
-                max_safe_mip_level,
-                texture_safe_mip_level);
-        }
-
-        if max_safe_mip_level > 0 {
-            packed_texture_max_mip_level = cast(s32) max_safe_mip_level;
-            gl_generate_mipmap_levels_for_texture_bound_to_binding_target_of_active_texture_unit(
-                GL_TEXTURE_2D_ARRAY);
-            gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
-                GL_TEXTURE_2D_ARRAY,
-                GL_TEXTURE_MAX_LEVEL,
-                packed_texture_max_mip_level);
-            gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
-                GL_TEXTURE_2D_ARRAY,
-                GL_TEXTURE_MIN_FILTER,
-                GL_LINEAR_MIPMAP_LINEAR);
-            if gl.GL_EXT_texture_filter_anisotropic {
-                maximum_anisotropy: GLfloat;
-                gl_get_float_values_for_state_parameter(
-                    GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT,
-                    *maximum_anisotropy);
-                gl_set_float_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(
-                    GL_TEXTURE_2D_ARRAY,
-                    GL_TEXTURE_MAX_ANISOTROPY_EXT,
-                    min(4.0, maximum_anisotropy));
-            }
-            log("Packed material textures use % safe mip level(s)",
-                packed_texture_max_mip_level);
-        }
-    }
+    if generate_mipmaps generate_safe_packed_texture_mipmaps(ptr);
 
     texture_is_compressed: GLint;
     base_level_compressed_bytes: GLint;
@@ -674,14 +700,14 @@ init :: (
     }
 
     // make texture unit 1 the active unit for the bounding box texture
-    gl_set_active_texture_unit(GL_TEXTURE1);
+    gl_set_active_texture_unit(1);
 
     // generate a texture name for the 1d bounding box lookup texture
-    packed_texture_bounding_boxes_gl_id = gl_create_texture();
+    packed_texture_bounding_boxes_gl_id = gl_create_texture(.TEXTURE_1D);
 
     // bind it so we can configure and upload data
     gl_bind_texture_to_binding_target_of_active_texture_unit(
-        GL_TEXTURE_1D,
+        .TEXTURE_1D,
         packed_texture_bounding_boxes_gl_id,
     );
 
@@ -693,7 +719,7 @@ init :: (
         MAX_NUM_TEXTURES,
         0,
         GL_RGBA,
-        GL_FLOAT,
+        .FLOAT,
         bounding_boxes.data,
     );
 
@@ -724,10 +750,10 @@ init :: (using ptr : * Packed_Texture_Rendering) {
     init(*base);
 
     // tell the shader which texture units correspond to which samplers
-    gl_set_active_shader_program(renderer.shader_program_gl_handle);
-    set_packed_textures_uniform(*renderer, 0);
-    set_packed_texture_bounding_boxes_uniform(*renderer, 1);
-    gl_clear_active_shader_program();
+    gl_bind_shader_program(renderer.shader_program_gl_handle);
+    set_uniform(*renderer, *renderer.uniform_bindings.packed_textures, 0);
+    set_uniform(*renderer, *renderer.uniform_bindings.packed_texture_bounding_boxes, 1);
+    gl_unbind_shader_program();
 }
 
 load_model :: (using ptr: *Packed_Texture_Rendering, base_path: string) {

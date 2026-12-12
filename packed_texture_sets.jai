@@ -52,9 +52,9 @@ retain_packed_texture_prefix :: (using ptr: *Packed_Texture_Rendering_Base) {
 }
 
 deinit :: (using ptr: *Packed_Texture_Rendering_Base) {
-    if packed_texture_array_gl_id != 0 gl_delete_texture(packed_texture_array_gl_id);
-    if retired_texture_array_gl_id != 0 gl_delete_texture(retired_texture_array_gl_id);
-    if packed_texture_bounding_boxes_gl_id != 0 gl_delete_texture(packed_texture_bounding_boxes_gl_id);
+    if packed_texture_array_gl_id.value != 0 gl_delete_texture(packed_texture_array_gl_id);
+    if retired_texture_array_gl_id.value != 0 gl_delete_texture(retired_texture_array_gl_id);
+    if packed_texture_bounding_boxes_gl_id.value != 0 gl_delete_texture(packed_texture_bounding_boxes_gl_id);
     deinit(*metadata);
     ptr.* = .{};
 }
@@ -67,7 +67,7 @@ replace_packed_texture_suffix_opengl :: (
     packs: [] Packed_Textures,
     budgeter: *GL_Budgeter = null,
 ) -> bool {
-    if retired_texture_array_gl_id != 0 return false;
+    if retired_texture_array_gl_id.value != 0 return false;
     new_layout: Packed_Texture_Layout;
     defer deinit(*new_layout);
     new_layout.side_length_px = metadata.side_length_px;
@@ -104,31 +104,31 @@ replace_packed_texture_suffix_opengl :: (
     if page_count > maximum_layers || side > maximum_side return false;
     if compressed && !gl.GL_EXT_texture_compression_s3tc return false;
 
-    grow := packed_texture_array_gl_id == 0 || page_count > page_capacity
+    grow := packed_texture_array_gl_id.value == 0 || page_count > page_capacity
         || metadata.side_length_px != side || resident_compressed != compressed;
     if grow && persistent_page_count > 0 && !packed_texture_copy_image_available() {
         log_error("Growing a resident packed texture array requires OpenGL copy-image support");
         return false;
     }
 
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_ALIGNMENT, 1);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_ROW_LENGTH, 0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_SKIP_PIXELS, 0);
     gl_set_integer_pixel_storage_parameter(GL_UNPACK_SKIP_ROWS, 0);
     if grow {
         retired_texture_array_gl_id = packed_texture_array_gl_id;
-        packed_texture_array_gl_id = gl_create_texture();
+        packed_texture_array_gl_id = gl_create_texture(.TEXTURE_2D_ARRAY);
         page_capacity = page_count;
-        gl_bind_texture_to_binding_target_of_active_texture_unit(GL_TEXTURE_2D_ARRAY, packed_texture_array_gl_id);
-        internal_format: GLint = xx GL_RGBA8;
-        if compressed internal_format = xx GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+        gl_bind_texture_to_binding_target_of_active_texture_unit(.TEXTURE_2D_ARRAY, packed_texture_array_gl_id);
+        internal_format: GL_Texture_Internal_Format = .RGBA8;
+        if compressed internal_format = .COMPRESSED_RGBA_S3TC_DXT5_EXT;
         mip_side := side;
         packed_texture_max_mip_level = 0;
         while true {
             gl_define_3d_image_for_texture_bound_to_binding_target_of_active_texture_unit(
                 budgeter, GL_TEXTURE_2D_ARRAY, packed_texture_max_mip_level, internal_format,
-                xx mip_side, xx mip_side, xx page_capacity, 0, GL_RGBA, GL_UNSIGNED_BYTE, null,
+                xx mip_side, xx mip_side, xx page_capacity, 0, .RGBA, .UNSIGNED_BYTE, null,
                 packed_texture_page_byte_count(mip_side, compressed) * page_capacity);
             if mip_side == 1 break;
             mip_side /= 2;
@@ -152,7 +152,7 @@ replace_packed_texture_suffix_opengl :: (
         gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, packed_texture_max_mip_level);
     } else {
-        gl_bind_texture_to_binding_target_of_active_texture_unit(GL_TEXTURE_2D_ARRAY, packed_texture_array_gl_id);
+        gl_bind_texture_to_binding_target_of_active_texture_unit(.TEXTURE_2D_ARRAY, packed_texture_array_gl_id);
     }
 
     next_page := persistent_page_count;
@@ -168,7 +168,7 @@ replace_packed_texture_suffix_opengl :: (
                 gl_update_3d_subimage_of_texture_bound_to_binding_target_of_active_texture_unit(
                     budgeter, GL_TEXTURE_2D_ARRAY, xx mip, 0, 0, next_page,
                     xx level.page_side_length_px, xx level.page_side_length_px, xx pack.pages.page_count_per_mip_level,
-                    GL_RGBA, GL_UNSIGNED_BYTE, level.pixels.data, level.pixels.count,
+                    .RGBA, .UNSIGNED_BYTE, level.pixels.data, level.pixels.count,
                     cast(s64) level.page_side_length_px * RGBA8_BYTES_PER_PIXEL, .BORROW_UNTIL_COMPLETE);
             }
         }
@@ -186,16 +186,16 @@ replace_packed_texture_suffix_opengl :: (
         bounding_boxes[index] = .{cast(float) placement.top_left_x / side, cast(float) placement.top_left_y / side,
             cast(float) placement.w / side, cast(float) placement.h / side};
     }
-    gl_set_active_texture_unit(GL_TEXTURE1);
-    if packed_texture_bounding_boxes_gl_id == 0 packed_texture_bounding_boxes_gl_id = gl_create_texture();
-    gl_bind_texture_to_binding_target_of_active_texture_unit(GL_TEXTURE_1D, packed_texture_bounding_boxes_gl_id);
+    gl_set_active_texture_unit(1);
+    if packed_texture_bounding_boxes_gl_id.value == 0 packed_texture_bounding_boxes_gl_id = gl_create_texture(.TEXTURE_1D);
+    gl_bind_texture_to_binding_target_of_active_texture_unit(.TEXTURE_1D, packed_texture_bounding_boxes_gl_id);
     gl_define_1d_image_for_texture_bound_to_binding_target_of_active_texture_unit(
-        budgeter, GL_TEXTURE_1D, 0, GL_RGBA32F, MAX_NUM_PACKED_TEXTURES, 0, GL_RGBA, GL_FLOAT,
+        budgeter, GL_TEXTURE_1D, 0, .RGBA32F, MAX_NUM_PACKED_TEXTURES, 0, .RGBA, .FLOAT,
         bounding_boxes.data, size_of(type_of(bounding_boxes)), .COPY);
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(GL_TEXTURE_1D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(GL_TEXTURE_1D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     gl_set_integer_parameter_for_texture_bound_to_binding_target_of_active_texture_unit(GL_TEXTURE_1D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    gl_set_active_texture_unit(GL_TEXTURE0);
+    gl_set_active_texture_unit(0);
     log("Packed texture set: % persistent + % map/new pages, % placements (capacity %)",
         persistent_page_count, page_count - persistent_page_count, metadata.textures.count, page_capacity);
     return true;
